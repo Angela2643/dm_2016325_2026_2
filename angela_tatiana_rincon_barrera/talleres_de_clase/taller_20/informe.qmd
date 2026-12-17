@@ -1,0 +1,200 @@
+---
+title: "Taller 20: reducción de dimensionalidad"
+lang: es
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-title: "Contenido"
+    code-fold: show
+    code-summary: "Ver código"
+    theme: flatly
+execute:
+  warning: false
+  message: false
+jupyter: python3
+---
+
+```{python}
+#| label: paquetes
+#| include: false
+import itertools
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from IPython.display import Markdown, display
+from sklearn.decomposition import PCA, FactorAnalysis
+from sklearn.feature_selection import VarianceThreshold
+from sklearn.preprocessing import StandardScaler
+
+
+def f(x, d=1):
+    texto = f"{x:,.{d}f}"
+    return texto.replace(",", "_").replace(".", ",").replace("_", ".")
+
+
+def pct(x, d=1):
+    return f"{f(100 * x, d)} %"
+
+
+def tabla(df, d=2, indice=False):
+    salida = df.copy()
+    for c in salida.columns:
+        if pd.api.types.is_float_dtype(salida[c]):
+            salida[c] = salida[c].map(lambda v: f(v, d))
+    display(Markdown(salida.to_markdown(index=indice)))
+```
+
+## Datos
+
+Se usan los datos simulados del código esqueleto: 300 municipios con cinco indicadores (cobertura de acueducto y de alcantarillado en %, IRCA, población y altitud) y dos variables de ruido puro (`ruido_1` y `ruido_2`) que no tienen relación con nada. La simulación tiene dos poblaciones de 150 municipios: una con buena cobertura y agua de buena calidad, y otra con baja cobertura y agua de mala calidad.
+
+```{python}
+#| label: datos
+rng = np.random.default_rng(123)
+n = 300
+datos = pd.DataFrame({
+    "cobertura_acueducto": np.r_[rng.normal(85, 6, n // 2), rng.normal(45, 8, n // 2)],
+    "alcantarillado": np.r_[rng.normal(78, 7, n // 2), rng.normal(38, 9, n // 2)],
+    "irca": np.r_[rng.normal(14, 5, n // 2), rng.normal(56, 8, n // 2)],
+    "poblacion": np.r_[rng.lognormal(10.6, 0.6, n // 2), rng.lognormal(9.0, 0.7, n // 2)],
+    "altitud": np.r_[rng.normal(1200, 400, n // 2), rng.normal(600, 300, n // 2)],
+    "ruido_1": rng.normal(0, 1, n),
+    "ruido_2": rng.normal(0, 1, n),
+})
+datos.describe().round(2)
+```
+
+## 1. Filtro de varianza casi nula y de correlación alta
+
+**Varianza casi nula.** Una variable casi constante no ayuda a distinguir a los municipios. Se usa `VarianceThreshold` con un umbral de 0,01 sobre los datos originales.
+
+```{python}
+#| label: varianza
+filtro = VarianceThreshold(threshold=0.01).fit(datos)
+varianzas = pd.DataFrame({"Variable": datos.columns, "Varianza": filtro.variances_,
+                          "Valores distintos": datos.nunique().values,
+                          "Se conserva": filtro.get_support()})
+tabla(varianzas, d=2)
+tras_varianza = datos.columns[filtro.get_support()].tolist()
+```
+
+Ninguna variable tiene varianza casi nula: las siete se conservan. La varianza más baja es la de `ruido_2` (`{python} f(datos["ruido_2"].var(), 2)`), que está lejos de cero, y todas las variables tienen 300 valores distintos. Este filtro solo detecta variables casi constantes; no detecta variables que varían pero no aportan información, como las dos de ruido.
+
+**Correlación alta.** Si dos variables tienen una correlación mayor que 0,9 en valor absoluto, llevan casi la misma información y se elimina una de las dos.
+
+```{python}
+#| label: correlacion
+corr = datos[tras_varianza].corr()
+pares = pd.DataFrame(
+    [(a, b, corr.loc[a, b]) for a, b in itertools.combinations(tras_varianza, 2)],
+    columns=["Variable 1", "Variable 2", "Correlación"],
+)
+pares["|r|"] = pares["Correlación"].abs()
+tabla(pares.sort_values("|r|", ascending=False).head(6), d=3)
+
+eliminar = set()
+for a, b in itertools.combinations(tras_varianza, 2):
+    if abs(corr.loc[a, b]) > 0.9 and a not in eliminar and b not in eliminar:
+        eliminar.add(b)
+sobreviven = [v for v in tras_varianza if v not in eliminar]
+print("Se eliminan:", sorted(eliminar) or "ninguna", "  sobreviven:", len(sobreviven))
+```
+
+```{python}
+#| label: valores-correlacion
+#| include: false
+mayor = pares.sort_values("|r|", ascending=False).iloc[0]
+```
+
+**Sobreviven las `{python} len(sobreviven)` variables.** La correlación más fuerte es la de `{python} mayor["Variable 1"]` con `{python} mayor["Variable 2"]` (`{python} f(mayor["Correlación"], 4)`), que queda justo por debajo del umbral de 0,9; la siguen cobertura de acueducto con alcantarillado y alcantarillado con IRCA, alrededor de 0,88. Estas tres variables son muy redundantes entre sí (miden el mismo atraso en servicios), pero ninguna supera el umbral, así que el filtro no elimina ninguna. Con un umbral de 0,85 se eliminarían dos de las tres. El resultado depende mucho del umbral, y por eso conviene revisar la matriz de correlaciones y no solo aplicar el corte.
+
+## 2. PCA sobre las variables estandarizadas
+
+Las variables tienen escalas muy distintas (la población está en cientos de miles y los indicadores en porcentajes), así que se estandarizan antes del PCA. Sin estandarizar, la población, con la mayor varianza, dominaría la primera componente.
+
+```{python}
+#| label: pca
+Z = StandardScaler().fit_transform(datos[sobreviven])
+pca = PCA().fit(Z)
+var_exp = pd.DataFrame({
+    "Componente": [f"CP{i + 1}" for i in range(len(sobreviven))],
+    "Valor propio": pca.explained_variance_,
+    "Varianza explicada": pca.explained_variance_ratio_,
+    "Acumulada": pca.explained_variance_ratio_.cumsum(),
+})
+tabla(var_exp, d=3)
+```
+
+```{python}
+#| label: fig-scree
+#| fig-cap: "Scree plot: varianza explicada por cada componente"
+fig, ax = plt.subplots(figsize=(6.5, 3.8))
+x = np.arange(1, len(sobreviven) + 1)
+ax.bar(x, pca.explained_variance_ratio_, color="steelblue", label="Por componente")
+ax.plot(x, pca.explained_variance_ratio_.cumsum(), "o-", color="darkorange", label="Acumulada")
+ax.set_xticks(x); ax.set_xlabel("Componente principal"); ax.set_ylabel("Proporción de varianza")
+ax.legend(); plt.show()
+```
+
+```{python}
+#| label: valores-pca
+#| include: false
+r = pca.explained_variance_ratio_
+n_kaiser = int((pca.explained_variance_ > 1).sum())
+```
+
+Las tres primeras componentes explican el `{python} pct(r[0])`, el `{python} pct(r[1])` y el `{python} pct(r[2])` de la varianza, es decir, el **`{python} pct(r[:3].sum())` acumulado**. La primera componente sola resume más de la mitad de la información de las siete variables. En el scree plot hay un codo claro después de la primera componente, y `{python} n_kaiser` componentes tienen valor propio mayor que 1 (criterio de Kaiser), pero la segunda, como se ve en el punto 3, corresponde a las variables de ruido.
+
+## 3. Interpretación de la primera componente
+
+```{python}
+#| label: loadings
+loadings = pd.DataFrame(pca.components_[:3].T, index=sobreviven, columns=["CP1", "CP2", "CP3"])
+tabla(loadings.reset_index().rename(columns={"index": "Variable"}).sort_values("CP1", key=abs, ascending=False))
+```
+
+```{python}
+#| label: valores-loadings
+#| include: false
+cp1 = loadings["CP1"]
+signo = np.sign(cp1["irca"])
+```
+
+En la **CP1**, los loadings más grandes en valor absoluto son los de cobertura de acueducto (`{python} f(cp1["cobertura_acueducto"], 2)`), IRCA (`{python} f(cp1["irca"], 2)`) y alcantarillado (`{python} f(cp1["alcantarillado"], 2)`), seguidos de población (`{python} f(cp1["poblacion"], 2)`) y altitud (`{python} f(cp1["altitud"], 2)`). Las dos variables de ruido tienen loadings cercanos a cero. La IRCA tiene signo contrario a las coberturas: un puntaje alto en la CP1 corresponde a un municipio con **baja cobertura de acueducto y alcantarillado, agua de mala calidad, menos población y menor altitud**. La CP1 es, por tanto, un **índice de rezago en agua y saneamiento**, y separa las dos poblaciones simuladas. (El signo de una componente es arbitrario: si se invirtiera, la interpretación sería la misma con el sentido contrario).
+
+La **CP2**, en cambio, está formada casi solo por `ruido_1` y `ruido_2`. Esto muestra un límite del PCA: maximiza la varianza, no la relevancia, y las variables de ruido, una vez estandarizadas, tienen tanta varianza como cualquier otra.
+
+## 4. Análisis factorial con 2 factores y rotación Varimax
+
+```{python}
+#| label: factorial
+fa = FactorAnalysis(n_components=2, rotation="varimax", random_state=0).fit(Z)
+cargas = pd.DataFrame(fa.components_.T, index=sobreviven, columns=["Factor 1", "Factor 2"])
+
+# Para comparar en la misma escala, los loadings del PCA se pasan a correlaciones
+# entre la variable y la componente (loading × raíz del valor propio).
+pca_corr = pd.DataFrame(pca.components_[:2].T * np.sqrt(pca.explained_variance_[:2]),
+                        index=sobreviven, columns=["CP1 (corr.)", "CP2 (corr.)"])
+comparacion = pd.concat([cargas, pca_corr], axis=1)
+comparacion["Comunalidad AF"] = (cargas ** 2).sum(axis=1)
+tabla(comparacion.reset_index().rename(columns={"index": "Variable"}))
+```
+
+```{python}
+#| label: valores-factorial
+#| include: false
+f1 = cargas["Factor 1"]
+f2 = cargas["Factor 2"]
+var_f = (cargas ** 2).sum() / len(sobreviven)
+```
+
+**Factor 1.** Tiene cargas muy altas en cobertura de acueducto (`{python} f(f1["cobertura_acueducto"], 2)`), IRCA (`{python} f(f1["irca"], 2)`) y alcantarillado (`{python} f(f1["alcantarillado"], 2)`), y moderadas en población y altitud. Es el mismo patrón de la CP1 (mismas variables, mismos signos relativos): el factor latente de **condiciones de agua y saneamiento**. Explica el `{python} pct(var_f.iloc[0])` de la varianza total.
+
+**Factor 2.** Es débil: explica solo el `{python} pct(var_f.iloc[1])` y su carga más alta es la de `ruido_2` (`{python} f(f2["ruido_2"], 2)`). No representa un constructo con sentido; con dos variables de ruido independientes no hay un segundo factor real que encontrar.
+
+**Comparación con el PCA.** Las dos técnicas coinciden en la estructura principal: un solo eje que agrupa las coberturas, la IRCA, la población y la altitud. La diferencia está en qué hacen con el ruido. El PCA, que busca resumir **toda** la varianza, le dedica una componente completa (la CP2) a las variables de ruido, con correlaciones altas. El análisis factorial solo modela la varianza **compartida** entre variables: por eso las comunalidades de cobertura, alcantarillado e IRCA son altas (alrededor de 0,9) y la de `ruido_1` es casi nula (`{python} f(comparacion.loc["ruido_1", "Comunalidad AF"], 2)`). La de `ruido_2` (`{python} f(comparacion.loc["ruido_2", "Comunalidad AF"], 2)`) no es baja solo porque se le pidió al modelo un segundo factor, y ese factor débil se apoya en ella. Además, la rotación Varimax concentra cada variable en un factor, lo que facilita nombrarlos.
+
+## Conclusión
+
+Los filtros de varianza y correlación no eliminan ninguna variable: las variables de ruido sí varían, y las tres variables de servicios están muy correlacionadas, pero justo por debajo de 0,9. El PCA muestra que una sola componente resume más de la mitad de la información y corresponde a un índice de rezago en agua y saneamiento. El análisis factorial confirma que hay un único factor latente con sentido. Para resumir estos indicadores bastaría con la CP1 o con el factor 1; las dos variables de ruido podrían descartarse, pero ningún filtro automático las habría detectado.
