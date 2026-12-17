@@ -2,7 +2,7 @@
 
 **Asignatura:** Minería de Datos (2016325) · **Lenguaje:** Python 3.13 · **Marco:** Streamlit
 
-**Aplicación publicada:** ENLACE_DE_LA_APLICACION
+**Aplicación publicada:** https://dhozimhkviw6auhmbhikgx.streamlit.app
 
 Esta carpeta contiene la aplicación completa del Taller 2 (dashboard, canasta, actualización y páginas de calidad), ampliada con tres funciones construidas a partir del texto de los anuncios:
 
