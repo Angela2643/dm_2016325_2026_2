@@ -1,0 +1,212 @@
+---
+title: "Taller 22: fundamentos de procesamiento de lenguaje natural"
+lang: es
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-title: "Contenido"
+    code-fold: show
+    code-summary: "Ver código"
+    theme: flatly
+execute:
+  warning: false
+  message: false
+jupyter: python3
+---
+
+```{python}
+#| label: paquetes
+#| include: false
+import math
+import re
+import unicodedata
+from collections import Counter
+import numpy as np
+import pandas as pd
+import spacy
+from IPython.display import Markdown, display
+
+nlp = spacy.load("es_core_news_sm")
+
+
+def f(x, d=1):
+    texto = f"{x:,.{d}f}"
+    return texto.replace(",", "_").replace(".", ",").replace("_", ".")
+
+
+def tabla(df, d=2, indice=False):
+    salida = df.copy()
+    for c in salida.columns:
+        if pd.api.types.is_float_dtype(salida[c]):
+            salida[c] = salida[c].map(lambda v: f(v, d))
+    display(Markdown(salida.to_markdown(index=indice)))
+```
+
+## Datos
+
+Se usan los 200 comentarios simulados del código esqueleto: cada uno es una de cuatro plantillas sobre el servicio de agua, con el nombre de uno de cinco municipios.
+
+```{python}
+#| label: datos
+rng = np.random.default_rng(123)
+plantillas = [
+    "El acueducto de {municipio} no funciona desde hace tres dias",
+    "La cobertura de agua en {municipio} ha mejorado mucho este año",
+    "Seguimos esperando que arreglen el alcantarillado en {municipio}",
+    "El servicio de agua en {municipio} llega sucio y con poca presion",
+]
+municipios_sim = ["Quibdo", "Riohacha", "Monteria", "Yopal", "Florencia"]
+comentarios = pd.DataFrame({
+    "id": range(200),
+    "texto": [rng.choice(plantillas).format(municipio=rng.choice(municipios_sim)) for _ in range(200)],
+})
+comentarios.head()
+```
+
+## 1. Normalización, tokenización y stopwords
+
+La normalización pasa el texto a minúsculas, quita las tildes (con la descomposición Unicode NFKD, que separa la letra de su tilde) y elimina la puntuación. Después se tokeniza por espacios y se quitan las stopwords de la lista de spaCy para español, **excepto "no"**: en estos comentarios la negación cambia el sentido ("no funciona"), así que se conserva.
+
+```{python}
+#| label: normalizacion
+def quitar_tildes(texto):
+    texto = texto.replace("ñ", "\x00").replace("Ñ", "\x01")      # se protege la ñ
+    base = unicodedata.normalize("NFKD", texto)
+    sin = "".join(c for c in base if not unicodedata.combining(c))
+    return sin.replace("\x00", "ñ").replace("\x01", "Ñ")
+
+
+def normalizar(texto):
+    texto = quitar_tildes(texto.lower())
+    texto = re.sub(r"[^a-z0-9ñ\s]", " ", texto)
+    return re.sub(r"\s+", " ", texto).strip()
+
+
+stopwords = {quitar_tildes(p) for p in nlp.Defaults.stop_words} - {"no"}
+
+comentarios["normalizado"] = comentarios["texto"].map(normalizar)
+comentarios["tokens"] = comentarios["normalizado"].str.split()
+comentarios["sin_stopwords"] = comentarios["tokens"].map(lambda t: [p for p in t if p not in stopwords])
+comentarios[["texto", "sin_stopwords"]].head()
+```
+
+```{python}
+#| label: valores-normalizacion
+#| include: false
+n_tok = comentarios["tokens"].map(len).sum()
+n_sin = comentarios["sin_stopwords"].map(len).sum()
+vocab_con = len({p for t in comentarios["tokens"] for p in t})
+vocab_sin = len({p for t in comentarios["sin_stopwords"] for p in t})
+```
+
+Hay `{python} f(n_tok, 0)` tokens en total; sin stopwords quedan `{python} f(n_sin, 0)` (el `{python} f(100 * (1 - n_sin / n_tok))` % de los tokens eran stopwords). El vocabulario baja de `{python} vocab_con` a `{python} vocab_sin` palabras distintas. La función que quita las tildes protege la ñ: la descomposición Unicode también separaría la virgulilla de la ñ, y "año" se convertiría en "ano", que es otra palabra.
+
+## 2. POS tagging: los 10 sustantivos más frecuentes
+
+El etiquetado gramatical (POS tagging) se hace con el modelo `es_core_news_sm` de spaCy sobre el **texto original**, no sobre el normalizado. El etiquetador usa el contexto de la oración, incluidas las stopwords, las mayúsculas y las tildes, para decidir la categoría de cada palabra; si se le entrega el texto ya recortado, se equivoca más. Después, los sustantivos se normalizan igual que en el punto 1 para contarlos. No se les aplica el filtro de stopwords, porque la lista de spaCy incluye "días", que aquí sí es un sustantivo con contenido.
+
+```{python}
+#| label: pos
+docs = list(nlp.pipe(comentarios["texto"]))
+etiquetas = Counter((normalizar(t.text), t.pos_) for d in docs for t in d)
+
+sustantivos = Counter()
+for (palabra, pos), conteo in etiquetas.items():
+    if pos == "NOUN":
+        sustantivos[palabra] += conteo
+
+top_sust = pd.DataFrame(sustantivos.most_common(10), columns=["Sustantivo", "Frecuencia"])
+tabla(top_sust)
+
+ejemplo = [(t.text, t.pos_) for t in docs[0]]
+print("Ejemplo:", ejemplo)
+```
+
+```{python}
+#| label: valores-pos
+#| include: false
+propios = Counter(normalizar(t.text) for d in docs for t in d if t.pos_ == "PROPN")
+n_sust = len(sustantivos)
+```
+
+Los sustantivos más frecuentes son `{python} ", ".join(top_sust["Sustantivo"].head(5))`, entre otros. La tabla tiene solo `{python} n_sust` filas y no 10: como los comentarios salen de cuatro plantillas, en todo el corpus hay únicamente `{python} n_sust` sustantivos comunes distintos, y sus frecuencias reflejan cuántas veces se usó cada plantilla ("agua" aparece en dos de ellas). Los nombres de los municipios no aparecen en la lista porque el modelo los etiqueta como nombres propios (`PROPN`), no como sustantivos comunes (`NOUN`).
+
+## 3. Gazetteer de municipios
+
+Un gazetteer es una lista de nombres conocidos que se buscan en el texto. Se usa una lista de capitales departamentales, escritas con sus tildes oficiales, y se normaliza igual que los comentarios. Así "Quibdó" en la lista encuentra "Quibdo" en el texto. Se busca por palabras completas, para no confundir, por ejemplo, un municipio con una parte de otra palabra.
+
+```{python}
+#| label: gazetteer
+gazetteer = ["Quibdó", "Riohacha", "Montería", "Yopal", "Florencia", "Leticia", "Mocoa",
+             "Arauca", "Inírida", "Mitú", "Puerto Carreño", "San José del Guaviare", "Bogotá"]
+gaz_norm = {normalizar(m): m for m in gazetteer}
+
+
+def municipios_en(texto):
+    texto_n = " " + normalizar(texto) + " "
+    return [original for clave, original in gaz_norm.items() if f" {clave} " in texto_n]
+
+
+comentarios["municipios"] = comentarios["texto"].map(municipios_en)
+comentarios[["texto", "municipios"]].head()
+```
+
+```{python}
+#| label: conteo-municipios
+conteo = Counter(m for lista in comentarios["municipios"] for m in lista)
+tabla(pd.DataFrame({"Municipio": gazetteer, "Comentarios": [conteo.get(m, 0) for m in gazetteer]}))
+sin_municipio = int((comentarios["municipios"].map(len) == 0).sum())
+varios = int((comentarios["municipios"].map(len) > 1).sum())
+```
+
+Cada comentario menciona exactamente un municipio: hay `{python} sin_municipio` comentarios sin ningún municipio detectado y `{python} varios` con más de uno. Solo aparecen los cinco municipios de la simulación; las demás capitales del gazetteer tienen cero menciones. La ventaja del gazetteer es que es exacto y fácil de auditar; su límite es que solo encuentra lo que está en la lista y en la forma en que está escrito (no detectaría, por ejemplo, una abreviatura o un error de digitación).
+
+## 4. Modelo de bigramas y perplejidad
+
+El modelo de bigramas estima la probabilidad de cada palabra dada la anterior. Se entrena con el texto **normalizado pero con stopwords**: para modelar el lenguaje hacen falta las palabras funcionales ("de", "en", "el"), que son justamente las que forman la secuencia. Se agregan los marcadores de inicio `<s>` y de fin `</s>`, y se usa **suavizado de Laplace** (sumar 1 a cada conteo) para que un bigrama nunca visto no tenga probabilidad cero. Las palabras que no están en el vocabulario se reemplazan por `<unk>`.
+
+```{python}
+#| label: bigramas
+oraciones = [["<s>"] + t + ["</s>"] for t in comentarios["tokens"]]
+vocab = {p for o in oraciones for p in o} | {"<unk>"}
+V = len(vocab)
+uni = Counter(p for o in oraciones for p in o[:-1])
+bi = Counter((o[i], o[i + 1]) for o in oraciones for i in range(len(o) - 1))
+
+
+def prob(anterior, palabra):
+    return (bi[(anterior, palabra)] + 1) / (uni[anterior] + V)
+
+
+def perplejidad(texto):
+    palabras = [p if p in vocab else "<unk>" for p in normalizar(texto).split()]
+    secuencia = ["<s>"] + palabras + ["</s>"]
+    log_p = sum(math.log(prob(secuencia[i], secuencia[i + 1])) for i in range(len(secuencia) - 1))
+    return math.exp(-log_p / (len(secuencia) - 1))
+
+
+nuevos = [
+    comentarios["texto"].iloc[0],
+    "El servicio de agua en Yopal no funciona desde hace dos dias",
+    "El acueducto de Riohacha llega sucio y con poca presion",
+    "La alcaldia publico el presupuesto anual de obras",
+]
+pp = pd.DataFrame({"Comentario nuevo": nuevos, "Perplejidad": [perplejidad(t) for t in nuevos]})
+tabla(pp, d=1)
+print("Tamaño del vocabulario (con <s>, </s> y <unk>):", V)
+```
+
+```{python}
+#| label: valores-bigramas
+#| include: false
+p0, p1, p2, p3 = pp["Perplejidad"]
+```
+
+La perplejidad mide qué tan "sorprendido" está el modelo con un texto: es como el número de palabras entre las que tendría que adivinar en cada paso. Más baja es mejor. Como referencia, la primera fila es un comentario del propio corpus, con perplejidad de `{python} f(p0)`.
+
+- El comentario nuevo principal, *"El servicio de agua en Yopal no funciona desde hace dos dias"*, tiene una perplejidad de **`{python} f(p1)`**. Combina el comienzo de una plantilla con el final de otra, y además trae una palabra que el modelo nunca vio ("dos"), así que algunos bigramas son nuevos para el modelo.
+- *"El acueducto de Riohacha llega sucio y con poca presion"* mezcla el comienzo de una plantilla con el final de otra, pero sin palabras nuevas. Su perplejidad (`{python} f(p2)`) es casi igual a la del comentario del corpus: el modelo de bigramas solo mira pares de palabras seguidas, y todos sus pares ya aparecían en el entrenamiento, salvo el punto de unión.
+- Un texto de otro tema, sobre el presupuesto municipal, tiene `{python} f(p3)`: casi todas sus palabras y bigramas son desconocidos.
+
+El modelo reconoce bien el lenguaje de los comentarios con los que se entrenó y castiga los textos que se alejan de él. Lo que más sube la perplejidad son las palabras y los pares de palabras que el modelo no conoce; recombinar frases conocidas casi no la afecta, porque un modelo de bigramas no tiene memoria más allá de la palabra anterior. El suavizado de Laplace evita las probabilidades cero, pero reparte mucha probabilidad entre bigramas que nunca ocurren; con un corpus real convendría un suavizado como el de Kneser-Ney o una interpolación con unigramas.
