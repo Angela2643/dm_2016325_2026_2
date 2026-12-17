@@ -1,0 +1,205 @@
+---
+title: "Taller 21: métodos modernos de reducción de dimensionalidad"
+lang: es
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-title: "Contenido"
+    code-fold: show
+    code-summary: "Ver código"
+    theme: flatly
+execute:
+  warning: false
+  message: false
+jupyter: python3
+---
+
+```{python}
+#| label: paquetes
+#| include: false
+import warnings
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from IPython.display import Markdown, display
+from sklearn.decomposition import PCA, TruncatedSVD
+from sklearn.manifold import TSNE, trustworthiness
+from sklearn.model_selection import train_test_split
+from sklearn.neural_network import MLPRegressor
+from sklearn.preprocessing import StandardScaler
+import umap
+
+warnings.filterwarnings("ignore")
+
+
+def f(x, d=1):
+    texto = f"{x:,.{d}f}"
+    return texto.replace(",", "_").replace(".", ",").replace("_", ".")
+
+
+def pct(x, d=1):
+    return f"{f(100 * x, d)} %"
+
+
+def tabla(df, d=3, indice=False):
+    salida = df.copy()
+    for c in salida.columns:
+        if pd.api.types.is_float_dtype(salida[c]):
+            salida[c] = salida[c].map(lambda v: f(v, d))
+    display(Markdown(salida.to_markdown(index=indice)))
+```
+
+## Datos
+
+Se usan los datos simulados del código esqueleto: 300 municipios con cobertura de acueducto y de alcantarillado (%), IRCA, población y altitud, estandarizados. La simulación tiene dos poblaciones de 150 municipios (buena y mala situación de agua y saneamiento). Esa etiqueta no se usa en ningún método; solo sirve para colorear los mapas.
+
+```{python}
+#| label: datos
+rng = np.random.default_rng(123)
+n = 300
+datos = pd.DataFrame({
+    "cobertura_acueducto": np.r_[rng.normal(85, 6, n // 2), rng.normal(45, 8, n // 2)],
+    "alcantarillado": np.r_[rng.normal(78, 7, n // 2), rng.normal(38, 9, n // 2)],
+    "irca": np.r_[rng.normal(14, 5, n // 2), rng.normal(56, 8, n // 2)],
+    "poblacion": np.r_[rng.lognormal(10.6, 0.6, n // 2), rng.lognormal(9.0, 0.7, n // 2)],
+    "altitud": np.r_[rng.normal(1200, 400, n // 2), rng.normal(600, 300, n // 2)],
+})
+X_esc = StandardScaler().fit_transform(datos)
+grupo = np.r_[np.zeros(n // 2), np.ones(n // 2)]   # solo para colorear
+```
+
+## 1. SVD truncado frente a PCA
+
+```{python}
+#| label: svd-pca
+svd = TruncatedSVD(n_components=2, random_state=0).fit(X_esc)
+pca = PCA(n_components=2).fit(X_esc)
+svd_crudo = TruncatedSVD(n_components=2, random_state=0).fit(datos.to_numpy())
+
+comparacion = pd.DataFrame({
+    "Método": ["SVD truncado (datos estandarizados)", "PCA (datos estandarizados)",
+               "SVD truncado (datos sin estandarizar)"],
+    "Componente 1": [svd.explained_variance_ratio_[0], pca.explained_variance_ratio_[0],
+                     svd_crudo.explained_variance_ratio_[0]],
+    "Componente 2": [svd.explained_variance_ratio_[1], pca.explained_variance_ratio_[1],
+                     svd_crudo.explained_variance_ratio_[1]],
+})
+comparacion["Total k = 2"] = comparacion["Componente 1"] + comparacion["Componente 2"]
+tabla(comparacion)
+```
+
+```{python}
+#| label: valores-svd
+#| include: false
+r_svd, r_pca = svd.explained_variance_ratio_, pca.explained_variance_ratio_
+iguales = np.allclose(r_svd, r_pca)
+```
+
+Sobre los datos estandarizados, el SVD truncado y el PCA explican **exactamente la misma varianza**: `{python} pct(r_pca[0])` la primera componente y `{python} pct(r_pca[1])` la segunda, `{python} pct(r_pca.sum())` en total. La razón es que el PCA es un SVD de la matriz centrada, y `X_esc` ya tiene media cero en cada columna. La única diferencia entre los dos es que `TruncatedSVD` **no centra** los datos (por eso sirve para matrices dispersas, como las de texto del Taller 4, donde centrar destruiría la dispersión).
+
+La tercera fila muestra lo que pasa si se aplica sobre los datos sin estandarizar: la primera componente "explica" el `{python} pct(svd_crudo.explained_variance_ratio_[0])` porque la población, con valores de cientos de miles, domina toda la varianza. No es una buena reducción: solo refleja la escala de una variable.
+
+## 2. t-SNE y UMAP
+
+Se usan hiperparámetros comparables: 30 vecinos (perplejidad 30 en t-SNE y `n_neighbors = 30` en UMAP) y semilla fija.
+
+```{python}
+#| label: proyecciones
+emb_tsne = TSNE(n_components=2, perplexity=30, random_state=42).fit_transform(X_esc)
+emb_umap = umap.UMAP(n_components=2, n_neighbors=30, min_dist=0.1, random_state=42).fit_transform(X_esc)
+emb_pca = pca.transform(X_esc)
+```
+
+```{python}
+#| label: fig-mapas
+#| fig-cap: "Proyecciones en 2 dimensiones con PCA, t-SNE y UMAP (color: población simulada)"
+fig, ejes = plt.subplots(1, 3, figsize=(12, 3.8))
+for ax, emb, titulo in zip(ejes, [emb_pca, emb_tsne, emb_umap], ["PCA", "t-SNE", "UMAP"]):
+    ax.scatter(emb[:, 0], emb[:, 1], c=grupo, cmap="coolwarm", s=10)
+    ax.set_title(titulo); ax.set_xticks([]); ax.set_yticks([])
+plt.tight_layout(); plt.show()
+```
+
+**Comparación visual.** Los dos métodos separan con claridad las dos poblaciones de municipios, como también lo hace el PCA. Las diferencias están en la forma:
+
+- **t-SNE** produce dos nubes alargadas, bien separadas, con los puntos repartidos de forma bastante uniforme dentro de cada una.
+- **UMAP** produce grupos más estrechos y compactos, con los bordes más marcados.
+- En el **PCA**, en cambio, la población de buena situación (azul) está mucho más dispersa que la otra. t-SNE y UMAP borran esa diferencia: le dan a los dos grupos un tamaño parecido. Por eso, en sus mapas, ni el tamaño de un grupo ni la distancia entre grupos deben interpretarse.
+
+En ninguno de los dos mapas los ejes tienen significado: a diferencia del PCA, no son combinaciones de las variables originales.
+
+## 3. Trustworthiness
+
+El *trustworthiness* mide si los vecinos de cada municipio en el mapa de 2 dimensiones también eran vecinos en los datos originales de 5 dimensiones. Vale 1 si el mapa no "inventa" vecindades.
+
+```{python}
+#| label: trustworthiness
+filas = []
+for k in [5, 10, 30]:
+    filas.append({"Vecinos (k)": k,
+                  "PCA": trustworthiness(X_esc, emb_pca, n_neighbors=k),
+                  "t-SNE": trustworthiness(X_esc, emb_tsne, n_neighbors=k),
+                  "UMAP": trustworthiness(X_esc, emb_umap, n_neighbors=k)})
+confianza = pd.DataFrame(filas)
+tabla(confianza, d=4)
+```
+
+```{python}
+#| label: valores-trust
+#| include: false
+t10 = confianza.set_index("Vecinos (k)").loc[10]
+mejor = "t-SNE" if t10["t-SNE"] > t10["UMAP"] else "UMAP"
+otro = "UMAP" if mejor == "t-SNE" else "t-SNE"
+```
+
+Con k = 10 vecinos, el trustworthiness es `{python} f(t10["t-SNE"], 3)` para t-SNE, `{python} f(t10["UMAP"], 3)` para UMAP y `{python} f(t10["PCA"], 3)` para PCA. **`{python} mejor` preserva mejor los vecindarios originales**, aunque la diferencia con `{python} otro` es pequeña: los dos superan 0,97, lo que significa que casi todos los vecinos que muestran en el mapa también lo eran en las 5 dimensiones. Es lo esperable: t-SNE está diseñado específicamente para preservar la estructura local, mientras que UMAP intenta equilibrar lo local y lo global. El PCA, que solo usa dos combinaciones lineales, queda por debajo de los dos.
+
+## 4. Autoencoder con espacio latente de 2 dimensiones
+
+El autoencoder es una red neuronal que comprime los 5 indicadores a 2 números (el espacio latente) y luego intenta reconstruir los 5 a partir de ellos. Se entrena con `MLPRegressor` de scikit-learn, con la arquitectura 5 → 16 → **2** → 16 → 5 y activación `tanh`. Para que la comparación sea honesta, los dos métodos se ajustan con el 75 % de los municipios y el error se mide también en el 25 % restante.
+
+```{python}
+#| label: autoencoder
+X_ent, X_pru = train_test_split(X_esc, test_size=0.25, random_state=2026)
+
+pca_ae = PCA(n_components=2).fit(X_ent)
+autoenc = MLPRegressor(hidden_layer_sizes=(16, 2, 16), activation="tanh", max_iter=5000,
+                       learning_rate_init=0.005, tol=1e-6, n_iter_no_change=50,
+                       random_state=42).fit(X_ent, X_ent)
+
+
+def ecm(X, Xr):
+    return float(((X - Xr) ** 2).mean())
+
+
+errores = pd.DataFrame({
+    "Método": ["PCA, 2 componentes", "Autoencoder, latente de 2"],
+    "ECM entrenamiento": [ecm(X_ent, pca_ae.inverse_transform(pca_ae.transform(X_ent))),
+                          ecm(X_ent, autoenc.predict(X_ent))],
+    "ECM prueba": [ecm(X_pru, pca_ae.inverse_transform(pca_ae.transform(X_pru))),
+                   ecm(X_pru, autoenc.predict(X_pru))],
+})
+tabla(errores, d=4)
+```
+
+```{python}
+#| label: valores-ae
+#| include: false
+e_pca, e_ae = errores["ECM prueba"].iloc[0], errores["ECM prueba"].iloc[1]
+e_pca_ent, e_ae_ent = errores["ECM entrenamiento"].iloc[0], errores["ECM entrenamiento"].iloc[1]
+if e_ae < e_pca:
+    frase_ae = (f"El autoencoder reconstruye mejor: en prueba su error cuadrático medio es {f(e_ae, 3)}, "
+                f"frente a {f(e_pca, 3)} del PCA, un {pct(1 - e_ae / e_pca, 0)} menor.")
+else:
+    frase_ae = (f"El autoencoder no mejora al PCA en prueba: su error cuadrático medio es {f(e_ae, 3)}, "
+                f"frente a {f(e_pca, 3)} del PCA.")
+```
+
+El error se mide en unidades estandarizadas (ECM de 1 equivale a no reconstruir nada y predecir la media). `{python} frase_ae` La ventaja viene de que el autoencoder puede aprender relaciones no lineales; el PCA solo puede reconstruir con un plano. En entrenamiento la diferencia es parecida (`{python} f(e_ae_ent, 3)` frente a `{python} f(e_pca_ent, 3)`), así que la mejora no es solo sobreajuste.
+
+A cambio, el autoencoder tiene costos: su resultado depende de la arquitectura, la semilla y el entrenamiento, y su espacio latente no se puede interpretar como los loadings del PCA, que dicen qué variables forman cada componente. Con solo 5 variables y 300 municipios, el PCA sigue siendo una opción muy razonable.
+
+## Conclusión
+
+Sobre datos estandarizados, el SVD truncado es lo mismo que el PCA, y con 2 componentes explica el `{python} pct(r_pca.sum())` de la varianza. t-SNE y UMAP separan bien las dos poblaciones y preservan los vecindarios mejor que el PCA (trustworthiness por encima de 0,97), con una ligera ventaja de `{python} mejor`; pero sus mapas solo sirven para ver grupos, no para medir distancias. El autoencoder reconstruye los datos con menos error que el PCA, a costa de perder interpretabilidad.
