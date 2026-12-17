@@ -1,0 +1,203 @@
+---
+title: "Taller 23: minería de texto y NLP aplicado"
+lang: es
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-title: "Contenido"
+    code-fold: show
+    code-summary: "Ver código"
+    theme: flatly
+execute:
+  warning: false
+  message: false
+jupyter: python3
+---
+
+```{python}
+#| label: paquetes
+#| include: false
+import numpy as np
+import pandas as pd
+from IPython.display import Markdown, display
+from sklearn.decomposition import LatentDirichletAllocation
+from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
+from sklearn.metrics import classification_report, f1_score
+from sklearn.metrics.pairwise import cosine_similarity
+from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
+from sklearn.naive_bayes import MultinomialNB
+from sklearn.pipeline import make_pipeline
+
+
+def f(x, d=1):
+    texto = f"{x:,.{d}f}"
+    return texto.replace(",", "_").replace(".", ",").replace("_", ".")
+
+
+def tabla(df, d=3, indice=False):
+    salida = df.copy()
+    for c in salida.columns:
+        if pd.api.types.is_float_dtype(salida[c]):
+            salida[c] = salida[c].map(lambda v: f(v, d))
+    display(Markdown(salida.to_markdown(index=indice)))
+```
+
+## Datos
+
+Se usan los 200 comentarios simulados del código esqueleto. Cada uno sale de una de cinco plantillas, con uno de cinco municipios, y tiene una clase: agua (dos plantillas), alcantarillado, facturación o atención.
+
+```{python}
+#| label: datos
+rng = np.random.default_rng(123)
+plantillas = [
+    ("El acueducto de {municipio} no funciona desde hace tres dias", "agua"),
+    ("La cobertura de agua en {municipio} ha mejorado mucho este año", "agua"),
+    ("Seguimos esperando que arreglen el alcantarillado en {municipio} ", "alcantarillado"),
+    ("La factura de {municipio} llego con un cobro excesivo este mes", "facturacion"),
+    ("El servicio de atencion al cliente en {municipio} fue muy amable", "atencion"),
+]
+municipios_sim = ["Quibdo", "Riohacha", "Monteria", "Yopal", "Florencia"]
+filas = rng.integers(0, len(plantillas), 200)
+comentarios = pd.DataFrame({
+    "id": range(200),
+    "texto": [plantillas[i][0].format(municipio=rng.choice(municipios_sim)) for i in filas],
+    "clase": [plantillas[i][1] for i in filas],
+})
+comentarios["plantilla"] = filas + 1      # solo para interpretar los resultados
+comentarios["clase"].value_counts()
+```
+
+Se quitan las palabras funcionales más comunes (artículos, preposiciones y verbos auxiliares). Se conserva "no", que en estos comentarios indica una falla del servicio.
+
+```{python}
+#| label: stopwords
+stopwords = ["el", "la", "de", "en", "al", "un", "con", "que", "este", "ha", "hace",
+             "desde", "fue", "muy", "mucho"]
+```
+
+## 1. TF-IDF y las 10 palabras con mayor IDF
+
+```{python}
+#| label: tfidf
+tfidf = TfidfVectorizer(stop_words=stopwords)
+X = tfidf.fit_transform(comentarios["texto"])
+idf = pd.DataFrame({"Palabra": tfidf.get_feature_names_out(), "IDF": tfidf.idf_})
+idf["Comentarios con la palabra"] = (X > 0).sum(axis=0).A1
+top_idf = idf.sort_values(["IDF", "Palabra"], ascending=[False, True]).head(10)
+tabla(top_idf)
+print("Dimensión de la matriz:", X.shape, "  proporción de celdas distintas de cero:",
+      round(X.nnz / (X.shape[0] * X.shape[1]), 3))
+```
+
+```{python}
+#| label: valores-idf
+#| include: false
+idf_max = idf["IDF"].max()
+empate = idf.loc[np.isclose(idf["IDF"], idf_max), "Palabra"].tolist()
+n_fact = int((comentarios["plantilla"] == 4).sum())
+```
+
+El IDF de una palabra es el mismo en todos los comentarios (solo depende de en cuántos aparece), así que su promedio coincide con su valor. Las palabras con mayor IDF son las más raras del corpus. Las cinco primeras (`{python} ", ".join(empate)`) están **empatadas** con IDF de `{python} f(idf_max, 3)`: son las palabras propias de la plantilla de facturación, la menos usada (`{python} n_fact` comentarios), y aparecen siempre juntas. Las siguen algunos nombres de municipios y las palabras de las plantillas de acueducto y de atención. En un corpus real, un IDF alto señala palabras específicas de pocos documentos; aquí, como todo sale de plantillas, solo refleja qué tan poco se usó cada una.
+
+## 2. Naive Bayes multinomial
+
+Se divide en 75 % de entrenamiento y 25 % de prueba, estratificado por clase. Además se estima el Macro-F1 con validación cruzada de 5 pliegues, con el vectorizador dentro de un pipeline para que el IDF se calcule solo con los datos de entrenamiento de cada pliegue.
+
+```{python}
+#| label: naive-bayes
+X_ent, X_pru, y_ent, y_pru = train_test_split(
+    comentarios["texto"], comentarios["clase"], test_size=0.25,
+    stratify=comentarios["clase"], random_state=2026)
+
+modelo = make_pipeline(TfidfVectorizer(stop_words=stopwords), MultinomialNB())
+modelo.fit(X_ent, y_ent)
+pred = modelo.predict(X_pru)
+macro_f1 = f1_score(y_pru, pred, average="macro")
+
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=2026)
+f1_cv = cross_val_score(modelo, comentarios["texto"], comentarios["clase"], cv=cv, scoring="f1_macro")
+print(classification_report(y_pru, pred, digits=3))
+print("Macro-F1 en validación cruzada:", f1_cv.round(3))
+```
+
+El **Macro-F1 en prueba es `{python} f(macro_f1, 3)`**, y en validación cruzada es `{python} f(f1_cv.mean(), 3)` en promedio. El Macro-F1 promedia el F1 de las cuatro clases sin ponderar por su tamaño, así que la clase pequeña (facturación) pesa lo mismo que la grande (agua). La clasificación es perfecta porque cada clase tiene palabras exclusivas: basta con ver "factura" o "alcantarillado" para saber la clase. Con comentarios reales, escritos libremente, el resultado sería mucho menor.
+
+## 3. LDA con 3 tópicos
+
+LDA trabaja con conteos de palabras, no con TF-IDF, así que se usa `CountVectorizer`. Se pide **3 tópicos**, aunque hay 4 clases y 5 plantillas.
+
+```{python}
+#| label: lda
+conteos = CountVectorizer(stop_words=stopwords)
+C = conteos.fit_transform(comentarios["texto"])
+lda = LatentDirichletAllocation(n_components=3, random_state=2026).fit(C)
+mezclas = lda.transform(C)
+comentarios["topico"] = mezclas.argmax(axis=1) + 1
+
+vocab = conteos.get_feature_names_out()
+palabras = pd.DataFrame({
+    "Tópico": [1, 2, 3],
+    "Palabras más representativas": [", ".join(vocab[lda.components_[k].argsort()[::-1][:8]]) for k in range(3)],
+})
+tabla(palabras)
+```
+
+```{python}
+#| label: lda-cruce
+tabla(pd.crosstab(comentarios["topico"], comentarios["clase"]).reset_index().rename(columns={"topico": "Tópico"}))
+tabla(pd.crosstab(comentarios["topico"], comentarios["plantilla"]).add_prefix("Plantilla ").reset_index()
+      .rename(columns={"topico": "Tópico"}))
+```
+
+```{python}
+#| label: valores-lda
+#| include: false
+cruce_pl = pd.crosstab(comentarios["topico"], comentarios["plantilla"])
+puros = [t for t in cruce_pl.index if (cruce_pl.loc[t] > 0).sum() == 1]
+```
+
+**LDA no reproduce las clases, sino las plantillas.** Cada tópico agrupa plantillas completas, sin partir ninguna: un comentario siempre cae en el tópico de su plantilla. Pero con solo 3 tópicos para 5 plantillas, LDA tiene que juntar algunas que no comparten tema:
+
+- `{python} "El tópico " + ", ".join(map(str, puros)) if puros else "Ningún tópico"` contiene una sola plantilla y coincide con una clase completa.
+- Los otros dos tópicos mezclan una plantilla de agua con otra de un tema distinto (facturación o atención).
+- La clase "agua" queda **repartida en dos tópicos**, porque sus dos plantillas no comparten casi ninguna palabra ("acueducto … no funciona" frente a "cobertura de agua … ha mejorado").
+
+LDA solo ve qué palabras aparecen juntas; no sabe que "acueducto" y "cobertura de agua" son el mismo tema para quien etiquetó los datos. Las clases reales son una decisión humana que el texto no siempre refleja.
+
+## 4. Similitud coseno y casi duplicados
+
+```{python}
+#| label: similitud
+S = cosine_similarity(X)
+i, j = np.triu_indices(len(comentarios), k=1)
+pares = pd.DataFrame({"id_1": i, "id_2": j, "Similitud": S[i, j]})
+pares = pares.sort_values(["Similitud", "id_1", "id_2"], ascending=[False, True, True])
+top3 = pares.head(3).copy()
+top3["Comentario 1"] = comentarios["texto"].iloc[top3["id_1"]].values
+top3["Comentario 2"] = comentarios["texto"].iloc[top3["id_2"]].values
+tabla(top3[["id_1", "id_2", "Similitud", "Comentario 1", "Comentario 2"]])
+
+identicos = int(np.isclose(pares["Similitud"], 1).sum())
+casi = pares[(pares["Similitud"] < 0.9999) & (pares["Similitud"] > 0.5)].head(2000).copy()
+casi["Comentario 1"] = comentarios["texto"].iloc[casi["id_1"]].values
+casi["Comentario 2"] = comentarios["texto"].iloc[casi["id_2"]].values
+clave = casi.apply(lambda r: tuple(sorted([r["Comentario 1"], r["Comentario 2"]])), axis=1)
+casi = casi[~clave.duplicated()].head(3)   # pares de textos distintos, sin repetir
+tabla(casi[["id_1", "id_2", "Similitud", "Comentario 1", "Comentario 2"]])
+```
+
+```{python}
+#| label: valores-similitud
+#| include: false
+n_pares = len(pares)
+sim_casi = casi["Similitud"].iloc[0]
+```
+
+Los tres pares más parecidos tienen **similitud coseno de 1**: son comentarios idénticos, con la misma plantilla y el mismo municipio. No son tres casos aislados: de los `{python} f(n_pares, 0)` pares posibles, `{python} f(identicos, 0)` son idénticos. Por eso, en vez de quedarse con los primeros, conviene mirar también la segunda tabla, que muestra pares de textos distintos: los no idénticos más parecidos (similitud de `{python} f(sim_casi, 3)`) son la misma plantilla con distinto municipio. Esos son los **casi duplicados**: el mismo reclamo, cambiando solo el lugar.
+
+En un sistema real de atención, esto serviría para detectar reclamos repetidos (copiar y pegar el mismo mensaje) o campañas en las que muchos usuarios envían el mismo texto. Con un umbral de similitud de 0,85 se marcarían tanto los duplicados exactos como estos casi duplicados; un umbral de 0,99 solo marcaría los idénticos.
+
+## Conclusión
+
+Con datos generados a partir de plantillas, todas las tareas resultan "fáciles": Naive Bayes clasifica sin errores, LDA recupera las plantillas y la similitud coseno encuentra cientos de duplicados. El ejercicio muestra cómo funciona cada paso del flujo (vectorizar, clasificar, descubrir temas y medir similitud) y también sus límites: LDA encuentra grupos de palabras, no las categorías que define una persona, y el IDF alto aquí solo indica qué plantillas se usaron menos.
